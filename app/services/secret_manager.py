@@ -23,8 +23,10 @@ def get_secret(secret_id: str) -> str:
         # Access the secret version.
         response = client.access_secret_version(request={"name": name})
 
-        # Decode the payload.
-        payload = response.payload.data.decode("UTF-8")
+        # Decode the payload and clean it.
+        # This removes leading/trailing whitespace (like \n) and quotes
+        # that can be accidentally included when saving the secret.
+        payload = response.payload.data.decode("UTF-8").strip().strip('"').strip("'")
         _secret_cache[secret_id] = payload
 
         return payload

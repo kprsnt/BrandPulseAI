@@ -117,13 +117,13 @@ You should receive an immediate response confirming the query was received:
 ```
 
 **To Verify the Results:**
-1.  Wait a minute or two for the processing to complete.
+1.  Wait a minute or two for the background processing to complete.
 2.  Go to the BigQuery console in your GCP project.
 3.  Navigate to the `brandpulse_data` dataset and query the `query_results` table:
     ```sql
-    SELECT * FROM `your-gcp-project-id.brandpulse_data.query_results`
+    SELECT * FROM `your-gcp-project-id.brandpulse_data.query_results` WHERE query_id = "the-query-id-from-the-api-response"
     ```
-You should see four "pending" rows get created almost instantly, and then get updated to "completed" or "error" as the pipeline finishes.
+You should see four new rows appear in the table at the same time, one for each model queried. Each row will have a `processing_status` of "completed" or "error", along with the full analysis results.
 
 ## Project Structure
 ```

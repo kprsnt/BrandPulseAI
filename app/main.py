@@ -25,10 +25,10 @@ async def process_single_model(
     query_id: str,
     request: QueryRequest,
     query_timestamp: datetime.datetime
-):
+) -> QueryResultRow:
     """
-    Processes a single LLM query, analyzes the result, and updates BigQuery.
-    This function is designed to be run concurrently for multiple models.
+    Processes a single LLM query, analyzes the result, and returns a
+    complete QueryResultRow object for insertion into BigQuery.
     """
     final_row_data = {
         "result_id": result_id,
@@ -44,14 +44,13 @@ async def process_single_model(
         # 1. Query the LLM
         raw_response = await query_function(model_name, request.query_text)
 
-        # Check for error strings returned by our client functions
         if isinstance(raw_response, str) and raw_response.lower().startswith("error"):
             raise ValueError(raw_response)
 
         # 2. Analyze the response
         analysis = await analysis_engine.analyze_response(request.brand_name, raw_response)
 
-        # 3. Prepare the final BigQuery row data on success
+        # 3. Prepare successful result data
         final_row_data.update({
             "raw_response": raw_response,
             "processing_status": "completed",
@@ -59,7 +58,7 @@ async def process_single_model(
         })
 
     except Exception as e:
-        # 4. Prepare the final BigQuery row data on failure
+        # 4. Prepare error result data
         error_message = f"Pipeline failed for model {model_name}: {e}"
         print(f"🔴 {error_message}")
         final_row_data.update({
@@ -67,20 +66,18 @@ async def process_single_model(
             "error_message": str(e)
         })
 
-    # 5. Create the Pydantic model and update the row in BigQuery
-    final_row = QueryResultRow(**final_row_data)
-    bigquery_client.update_row_with_result(final_row)
+    # 5. Return the Pydantic model
+    return QueryResultRow(**final_row_data)
 
 # --- Main background task orchestrator ---
 async def run_full_pipeline(
     query_id: str,
-    pending_rows: List[QueryResultRow],
     request: QueryRequest,
     query_timestamp: datetime.datetime
 ):
     """
-    Orchestrates the entire pipeline: querying all models concurrently
-    and waiting for them to complete.
+    Orchestrates the entire pipeline: querying all models concurrently,
+    collecting the results, and inserting them into BigQuery in a single batch.
     """
     models_to_query = [
         {"name": settings.gemini_flash_model, "tier": "free", "func": llm_clients.query_gemini},
@@ -90,20 +87,25 @@ async def run_full_pipeline(
     ]
 
     tasks = []
-    for i, model_info in enumerate(models_to_query):
+    for model_info in models_to_query:
         task = process_single_model(
             model_name=model_info["name"],
             model_tier=model_info["tier"],
             query_function=model_info["func"],
-            result_id=pending_rows[i].result_id,
+            result_id=str(uuid.uuid4()), # Generate result_id here
             query_id=query_id,
             request=request,
             query_timestamp=query_timestamp
         )
         tasks.append(task)
 
-    await asyncio.gather(*tasks)
-    print(f"✅ Full pipeline finished for query_id: {query_id}")
+    # Run all processing tasks concurrently and gather the results
+    results: List[QueryResultRow] = await asyncio.gather(*tasks)
+
+    # Insert all completed rows into BigQuery in one batch
+    bigquery_client.insert_rows(results)
+
+    print(f"✅ Full pipeline finished and data saved for query_id: {query_id}")
 
 # --- API Endpoints ---
 @app.get("/")
@@ -114,42 +116,17 @@ def read_root():
 @app.post("/query")
 def process_query(request: QueryRequest, background_tasks: BackgroundTasks):
     """
-    Accepts a query, logs pending tasks to BigQuery, and triggers the
-    asynchronous processing pipeline.
+    Accepts a query, triggers the asynchronous processing pipeline,
+    and returns a query_id for tracking.
     """
     try:
         query_id = str(uuid.uuid4())
         query_timestamp = datetime.datetime.now(datetime.timezone.utc)
 
-        models_to_query = [
-            settings.gemini_flash_model,
-            settings.gemini_pro_model,
-            settings.openrouter_model_1,
-            settings.openrouter_model_2,
-        ]
-
-        # 1. Create 'pending' rows for BigQuery
-        pending_rows = []
-        for model_name in models_to_query:
-            pending_rows.append(QueryResultRow(
-                result_id=str(uuid.uuid4()),
-                query_id=query_id,
-                project_id=request.project_id,
-                user_id=request.user_id,
-                query_text=request.query_text,
-                query_timestamp=query_timestamp,
-                model_name=model_name,
-                processing_status="pending"
-            ))
-
-        # 2. Insert pending rows into BigQuery
-        bigquery_client.insert_rows(pending_rows)
-
-        # 3. Add the full pipeline to run in the background
+        # Add the full pipeline to run in the background
         background_tasks.add_task(
             run_full_pipeline,
             query_id,
-            pending_rows,
             request,
             query_timestamp
         )
